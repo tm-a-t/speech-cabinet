@@ -35,6 +35,9 @@ Animation is made purely with CSS/JS, but the videos are rendered on server: a w
 
 ### Running
 
+Use Node.js 22.12 or newer and Yarn Classic. Install `ffmpeg` and `ffprobe` on the worker's `PATH`.
+Set `CHROME_PATH` to a Chrome executable or leave it at `auto` to let WebVideoCreatorNext download Chrome Headless Shell on the first render.
+
 1. Create a Postgres database.
 2. Copy `.env.example` to `.env` and fill in the variables. (Auth settings are not used for now.)
 3. If you want to enable background music for videos, save OST music files to `public/music`.
@@ -52,24 +55,22 @@ Animation is made purely with CSS/JS, but the videos are rendered on server: a w
     yarn dev:work
     ```
 
-   (The worker requires maximum Node 20 because the library for rendering videos uses a deprecated function.)
-
 ### Using Docker
 
-Requires Docker Desktop (or any Docker Engine + Compose v2). Tested on Apple Silicon via `linux/amd64` emulation and on linux/amd64 hosts.
+Requires Docker Desktop or Docker Engine with Compose v2. The Dockerfile installs Google Chrome for Linux AMD64 and ARM64.
 
 1. `cp .env.example .env` and fill in `NEXTAUTH_SECRET` (e.g. `openssl rand -base64 32`). `DATABASE_URL` is already wired to the compose `db` service.
 2. (Optional) drop `.m4a` files into `public/music/` if you want music in the rendered video. They must be named exactly as listed in `src/lib/music.ts`. Missing files are greyed out in the Music menu.
 3. Build and start web + worker + postgres:
    ```shell
-   DOCKER_DEFAULT_PLATFORM=linux/amd64 docker compose up -d --build
+   docker compose up -d --build
    ```
 4. Open <http://localhost:3000>.
 5. To tear down: `docker compose down`, or `down -v` to also wipe the DB and rendered videos.
 
 #### Troubleshooting
 
-- **macOS `Unable to locate package google-chrome-stable`**: the Chrome apt repo has no arm64 binary. Use `DOCKER_DEFAULT_PLATFORM=linux/amd64` as shown above to build for amd64 under Rosetta / QEMU.
+- **Chrome exits under AMD64 emulation on Apple Silicon**: run `DOCKER_DEFAULT_PLATFORM=linux/arm64 docker compose up -d --build` to use native ARM64 containers.
 - **First web request is slow**: `entrypoint.sh` runs `yarn db:push` on first boot to create the schema.
 - **Render gets stuck at "Rendering..."** on a fresh install: that was issue #20. The worker tried to fetch a gitignored music track and silently 404’d. From this version on, the default is `No music` and the Music menu disables tracks whose files are not installed. If a render still finishes without music (e.g. the file was removed between selection and render), the UI tells you so.
 

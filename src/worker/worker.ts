@@ -1,28 +1,19 @@
-/* eslint-disable @typescript-eslint/no-unsafe-member-access */
-/* eslint-disable @typescript-eslint/no-unsafe-assignment */
-/* eslint-disable @typescript-eslint/no-unsafe-call */
-
-
 import {boss, queue, type RenderVideoJob} from '~/server/queue';
 import {type DiscoData, serialize} from '~/lib/disco-data';
-import { getGifPath, getVideoPath, sleep } from "~/lib/utils";
+import { getGifPath, getVideoPath } from "~/lib/utils";
 import {totalDuration, totalTimeLimit} from '~/lib/time';
 import {db} from '~/server/db';
-// @ts-expect-error untyped lib :(
-import WebVideoCreator from 'web-video-creator';
-// @ts-expect-error untyped lib :(
-import { type Page } from "web-video-creator/core";
-import { type Page as PuppeteerPage } from "puppeteer-core";
+import WebVideoCreatorNext from 'web-video-creator-next';
 import { env } from "~/env";
 import { spawn } from 'child_process';
 
-const wvc = new WebVideoCreator();
+const wvc = new WebVideoCreatorNext();
 wvc.config({
-  browserVersion: '136.0.7103.113',
   debug: true,
   browserDebug: true,
   ffmpegDebug: true,
   ffmpegExecutablePath: 'ffmpeg',
+  ffprobeExecutablePath: 'ffprobe',
   browserExecutablePath: env.CHROME_PATH === "auto" ? undefined : env.CHROME_PATH,
   allowUnsafeContext: true,
   browserUseGPU: false,
@@ -33,7 +24,7 @@ const WEB_URL = env.WEB_URL ?? 'http://localhost:3000'
 const GIF_FPS = 10
 const GIF_WIDTH = 720
 
-/** Wall-clock cap for `video.startAndWait()` so a stuck WebVideoCreator run does not block the worker forever (#18). */
+/** Wall-clock cap for `video.startAndWait()` so a stuck render does not block the worker forever (#18). */
 const DEFAULT_RENDER_DEADLINE_MS = 60 * 60 * 1000;
 
 function renderDeadlineMs(): number {
@@ -65,11 +56,7 @@ function withDeadline<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
   });
 }
 
-/**
- * HEAD-probe a WEB_URL-relative asset. Returns true only on a 2xx response.
- * Used before wvc.addAudio() so a missing music file (#20) doesn't make the
- * Synthesizer's internal fetch throw inside startAndWait and hang the render.
- */
+// Check optional soundtrack files before handing them to the renderer (#20).
 async function urlExists(url: string): Promise<boolean> {
   try {
     const res = await fetch(url, {method: 'HEAD'});
@@ -91,19 +78,16 @@ async function renderVideo(data: DiscoData, id: string, convertToGif: boolean) {
       fps: 30,
       duration: Math.min(totalDuration(data), totalTimeLimit),
       outputPath: filename,
-      pagePrepareFn: async (page: Page) => {
-        const puppeteerPage = page.target as PuppeteerPage;
+      pagePrepareFn: async (page) => {
         const serialized = serialize(data);
-        await puppeteerPage.evaluate(({serialized}) => {
+        await page.target.evaluate(({serialized}) => {
           localStorage.setItem('data', serialized);
           window.dispatchEvent(new Event('disco', {}));
         }, { serialized });
       },
     });
 
-    // GIFs have no audio track (ffmpeg paletteuse drops audio), so there is no
-    // reason to fetch the music file at all. Skipping unconditionally makes the
-    // gif path bulletproof against #20 even if the user picked a missing track.
+    // Add the optional soundtrack only to MP4 exports.
     if (data.music && !convertToGif) {
       const musicUrl = WEB_URL + data.music;
       if (await urlExists(musicUrl)) {
@@ -114,18 +98,16 @@ async function renderVideo(data: DiscoData, id: string, convertToGif: boolean) {
           seekStart: data.skipMusicIntro ? 37000 : 0,
         });
       } else {
-        // Skip addAudio so wvc's Synthesizer doesn't 404 mid-render (#20).
-        // The render still succeeds - just silent - and the UI surfaces this.
         renderWarning = `Rendered without music: "${data.music}" was not found on the server.`;
         console.warn(`[worker] ${renderWarning}`);
       }
     }
 
-    video.on("progress", async (progress: number) => {
-      await db.video.update({where: {id}, data: {progress: Math.floor(progress)}}).catch(console.error);
+    video.on("progress", (progress: number) => {
+      void db.video.update({where: {id}, data: {progress: Math.floor(progress)}}).catch(console.error);
     });
     await withDeadline(
-      video.startAndWait() as Promise<void>,
+      video.startAndWait(),
       renderDeadlineMs(),
       'video.startAndWait',
     );
