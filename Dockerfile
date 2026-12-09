@@ -8,6 +8,7 @@ RUN wget -q -O - https://dl.google.com/linux/linux_signing_key.pub | tee /etc/ap
     && rm -rf /var/lib/apt/lists/*
 
 COPY package.json yarn.lock prisma/ ./
+COPY patches/ patches/
 RUN --mount=type=cache,target=/root/.yarn \
     YARN_CACHE_FOLDER=/root/.yarn \
     FFMPEG_BIN=/usr/bin/ffmpeg \

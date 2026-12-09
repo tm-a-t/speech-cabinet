@@ -1,0 +1,279 @@
+diff --git a/node_modules/web-video-creator-next/dist/api/SingleVideo.js b/node_modules/web-video-creator-next/dist/api/SingleVideo.js
+index 6329d3b..8683024 100644
+--- a/node_modules/web-video-creator-next/dist/api/SingleVideo.js
++++ b/node_modules/web-video-creator-next/dist/api/SingleVideo.js
+@@ -1,10 +1,23 @@
+ import assert from "assert";
++import { once } from "node:events";
+ import _ from "lodash";
+ import AsyncLock from "async-lock";
+ import Synthesizer from "../core/Synthesizer.js";
+ import Font from "../entity/Font.js";
+ import logger from "../lib/logger.js";
+ import util from "../lib/util.js";
++// Stop waiting on a dead page without giving up ownership of its resources.
++function waitForRender(task, signal) {
++    let onAbort;
++    const aborted = new Promise((_, reject) => {
++        onAbort = () => reject(signal.reason);
++        if (signal.aborted)
++            onAbort();
++        else
++            signal.addEventListener("abort", onAbort, { once: true });
++    });
++    return Promise.race([task, aborted]).finally(() => signal.removeEventListener("abort", onAbort));
++}
+ // 单幕视频
+ export default class SingleVideo extends Synthesizer {
+     url; // 页面URL
+@@ -60,39 +73,27 @@ export default class SingleVideo extends Synthesizer {
+     }
+     // 启动合成
+     start() {
+-        this.abortCallback = null;
+-        this.asyncLock.acquire("start", () => this.synthesize())
+-            .catch((err) => logger.error(err));
++        this.startAndWait().catch((err) => logger.error(err));
+     }
+     // 启动并等待完成
+     async startAndWait() {
+         await this.asyncLock.acquire("start", async () => {
+-            let onError;
+-            let onCrashed;
+-            let timer;
+-            const failurePromise = new Promise((_, reject) => {
+-                onError = (err) => reject(err instanceof Error ? err : new Error(String(err)));
+-                onCrashed = (err) => reject(new Error(`Page crashed during capture: ${err?.message || err}`));
+-                this.once("error", onError);
+-                this.once("pageCrashed", onCrashed);
+-                if (this.waitTimeout > 0) {
+-                    timer = setTimeout(() => {
+-                        this.abort();
+-                        reject(new Error(`startAndWait timed out after ${this.waitTimeout}ms`));
+-                    }, this.waitTimeout);
+-                }
+-            });
+-            const synthesizePromise = this.synthesize();
+-            // 错误已经由error事件路由，竞态结束后抑制迟到的拒绝避免unhandledRejection
+-            synthesizePromise.catch(() => {
+-            });
++            const cancellation = new AbortController();
++            const onError = (err) => cancellation.abort(err instanceof Error ? err : new Error(String(err)));
++            const onCrashed = (err) => onError(new Error(`Page crashed during capture: ${err?.message || err}`));
++            this.on("error", onError);
++            this.on("pageCrashed", onCrashed);
++            const timer = this.waitTimeout > 0
++                ? setTimeout(() => onError(new Error(`startAndWait timed out after ${this.waitTimeout}ms`)), this.waitTimeout)
++                : undefined;
+             try {
+-                await Promise.race([synthesizePromise, failurePromise]);
++                await this.synthesize(cancellation);
+             }
+             finally {
+                 clearTimeout(timer);
+                 this.off("error", onError);
+                 this.off("pageCrashed", onCrashed);
++                this.abortCallback = null;
+             }
+         });
+     }
+@@ -115,9 +116,10 @@ export default class SingleVideo extends Synthesizer {
+         fonts.forEach((font) => this.registerFont(font));
+     }
+     // 合成处理
+-    async synthesize() {
+-        const page = await this.acquirePage();
+-        try {
++    async synthesize(cancellation) {
++        const { signal } = cancellation;
++        let page;
++        const capture = async () => {
+             const { url, content, width, height, pageWaitForOptions, pageViewport = {} } = this;
+             // 监听页面实例发生的某些内部错误
+             page.on("error", (err) => this._emitError("Page error:\n" + err.stack));
+@@ -159,37 +161,47 @@ export default class SingleVideo extends Synthesizer {
+                 page.registerTimeActions(this.timeActions);
+             // 注册终止回调
+             this.abortCallback = () => page.target.evaluate(() => captureCtx.abort()).catch((err) => console.error(err));
+-            // 启动合成
+-            super.start();
+-            // 合成完成promise
+-            const completedPromise = new Promise((resolve) => this.once("completed", resolve));
+-            // 监听已渲染的帧输入到合成器
+-            page.on("frame", (buffer) => this.input(buffer));
+-            // 必须先挂录制完成监听再启动捕获：捕获可能于首帧同步收尾（如abort提前置位stopFlag），
+-            // 晚挂会丢失screencastCompleted事件导致永久等待
+-            const screencastCompleted = new Promise((resolve) => void page.once("screencastCompleted", resolve));
+-            // 启动捕获
+-            await page.startScreencast({
++            signal.throwIfAborted();
++            const encoding = super.start(signal);
++            page.on("frame", (buffer) => {
++                if (!signal.aborted)
++                    return this.input(buffer);
++            });
++            const completed = once(page, "screencastCompleted", { signal });
++            await Promise.all([completed, page.startScreencast({
+                 fps: this.fps,
+                 startTime: this.startTime,
+                 duration: this.duration,
+                 videoDecoderHardwareAcceleration: this.videoDecoderHardwareAcceleration,
+                 autostart: this.autostartRender
+-            });
+-            // 等待录制完成
+-            await screencastCompleted;
+-            // 停止录制
++            })]);
++            signal.throwIfAborted();
+             await page.stopScreencast();
+-            // 释放页面资源
++            return { encoding };
++        };
++        try {
++            await waitForRender(this.acquirePage().then(async (acquiredPage) => {
++                if (signal.aborted)
++                    await acquiredPage.close();
++                else
++                    page = acquiredPage;
++            }), signal);
++            signal.throwIfAborted();
++            const { encoding } = await waitForRender(capture(), signal);
+             await page.release();
+-            // 告知合成器结束输入
++            page = undefined;
++            signal.throwIfAborted();
+             this.endInput();
+-            // 等待合成完成
+-            await completedPromise;
++            await waitForRender(encoding, signal);
++            signal.throwIfAborted();
+         }
+         catch (err) {
+-            await page.release();
+-            this._emitError(err);
++            cancellation.abort(err);
++            this.pipeStream?.destroy();
++            this.pipeStream = null;
++            // Keep the render lock until the failed page and active encoder are gone.
++            await Promise.allSettled([page?.close(), this.encoderTask]);
++            throw signal.reason;
+         }
+     }
+     // 注册页面获取函数
+diff --git a/node_modules/web-video-creator-next/dist/core/Synthesizer.js b/node_modules/web-video-creator-next/dist/core/Synthesizer.js
+index c220c1c..f461c13 100644
+--- a/node_modules/web-video-creator-next/dist/core/Synthesizer.js
++++ b/node_modules/web-video-creator-next/dist/core/Synthesizer.js
+@@ -152,55 +152,84 @@ export default class Synthesizer extends EventEmitter {
+         }
+     }
+     // 启动合成
+-    start() {
++    start(signal) {
+         if (!this.pipeStream)
+             this.pipeStream = this.createPipeStream();
+-        // 捕获管道流引用，避免同步输入并 endInput 时 drain 提前置空导致编码器取到 null
+         const pipeStream = this.pipeStream;
+         assert(this.isReady(), "Synthesizer status is not READY, please reset the synthesizer: synthesizer.reset()");
+         this.setState(Synthesizer.STATE.SYNTHESIZING);
+         this._startupTime = _.defaultTo(this._startupTime, performance.now());
+         this._targetFrameCount = util.durationToFrameCount(this.duration, this.fps);
+-        (async () => {
++        return (async () => {
+             await fs.ensureDir(path.dirname(this.outputPath));
+             await fs.ensureDir(this.tmpDirPath);
+-            // 等待启动前已添加的音频加载完成
++            signal?.throwIfAborted();
+             await this.waitForAudiosLoaded();
+-            await new Promise((resolve, reject) => {
+-                this._createVideoEncoder(pipeStream)
+-                    .once("start", (cmd) => util.ffmpegLog(cmd))
+-                    .on("progress", (e) => {
+-                    if (!this._targetFrameCount)
+-                        return this._emitProgress(0);
+-                    const progres = e.frames / this._targetFrameCount;
+-                    this._emitProgress(progres * (this.audioSynthesis ? 98 : 100));
+-                })
+-                    .once("error", reject)
+-                    .once("end", resolve)
+-                    .run();
+-            });
++            signal?.throwIfAborted();
++            await this.runEncoder(this._createVideoEncoder(pipeStream).on("progress", (e) => {
++                if (!this._targetFrameCount)
++                    return this._emitProgress(0);
++                const progress = e.frames / this._targetFrameCount;
++                this._emitProgress(progress * (this.audioSynthesis ? 98 : 100));
++            }), signal, pipeStream);
++            signal?.throwIfAborted();
+             if (!this._isVideoChunk()) {
+                 if (this.audioSynthesis) {
+-                    // 等待渲染期间新添加的音频加载完成
+                     await this.waitForAudiosLoaded();
+-                    await new Promise((resolve, reject) => {
+-                        this._createAudioEncoder()
+-                            .once("start", (cmd) => util.ffmpegLog(cmd))
+-                            .on("progress", (e) => this._emitProgress(98 + ((e.percent || 0) * 0.02)))
+-                            .once("error", reject)
+-                            .once("end", resolve)
+-                            .run();
+-                    });
++                    signal?.throwIfAborted();
++                    await this.runEncoder(this._createAudioEncoder()
++                        .on("progress", (e) => this._emitProgress(98 + ((e.percent || 0) * 0.02))), signal);
++                    signal?.throwIfAborted();
+                     await fs.remove(this._swapFilePath);
+                 }
+                 else
+                     await fs.move(this._swapFilePath, this.outputPath, { overwrite: true });
+             }
++            signal?.throwIfAborted();
+             this.coverCapture && await this.captureCover();
+             this.setState(Synthesizer.STATE.COMPLETED);
+             this._emitCompleted();
+-        })()
+-            .catch((err) => this._emitError(err));
++        })().catch((err) => {
++            if (!signal?.aborted)
++                this._emitError(err);
++        });
++    }
++    runEncoder(encoder, signal, input) {
++        // Keep the task even if endInput() clears this.encoder or spawning is still pending.
++        this.encoderTask = new Promise((resolve, reject) => {
++            let killTimer;
++            const stop = () => {
++                const child = encoder.ffmpegProc;
++                if (!child || killTimer)
++                    return;
++                input?.unpipe(child.stdin);
++                if (child.stdin.writable)
++                    child.stdin.end();
++                killTimer = setTimeout(() => encoder.kill("SIGKILL"), 250);
++            };
++            const finish = (err) => {
++                clearTimeout(killTimer);
++                signal?.removeEventListener("abort", stop);
++                if (err)
++                    reject(err);
++                else
++                    resolve();
++            };
++            encoder.once("start", (cmd) => {
++                util.ffmpegLog(cmd);
++                // fluent-ffmpeg pipes stdin after emitting "start".
++                if (signal?.aborted)
++                    queueMicrotask(stop);
++            }).once("error", finish).once("end", () => finish());
++            signal?.addEventListener("abort", stop, { once: true });
++            try {
++                encoder.run();
++            }
++            catch (err) {
++                finish(err);
++            }
++        });
++        return this.encoderTask;
+     }
+     // 终止合成
+     abort() {

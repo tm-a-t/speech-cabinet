@@ -24,7 +24,6 @@ const WEB_URL = env.WEB_URL ?? 'http://localhost:3000'
 const GIF_FPS = 10
 const GIF_WIDTH = 720
 
-/** Wall-clock cap for `video.startAndWait()` so a stuck render does not block the worker forever (#18). */
 const DEFAULT_RENDER_DEADLINE_MS = 60 * 60 * 1000;
 
 function renderDeadlineMs(): number {
@@ -36,24 +35,6 @@ function renderDeadlineMs(): number {
     }
   }
   return DEFAULT_RENDER_DEADLINE_MS;
-}
-
-function withDeadline<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
-  if (!Number.isFinite(ms) || ms <= 0) {
-    return p;
-  }
-  return new Promise<T>((resolve, reject) => {
-    const t = setTimeout(() => {
-      reject(new Error(`${label} exceeded ${String(ms)}ms (RENDER_DEADLINE_MS)`));
-    }, ms);
-    p.then(
-      (v) => { clearTimeout(t); resolve(v); },
-      (e: unknown) => {
-        clearTimeout(t);
-        reject(e instanceof Error ? e : new Error(String(e)));
-      },
-    );
-  });
 }
 
 // Check optional soundtrack files before handing them to the renderer (#20).
@@ -78,6 +59,7 @@ async function renderVideo(data: DiscoData, id: string, convertToGif: boolean) {
       fps: 30,
       duration: Math.min(totalDuration(data), totalTimeLimit),
       outputPath: filename,
+      waitTimeout: renderDeadlineMs(),
       pagePrepareFn: async (page) => {
         const serialized = serialize(data);
         await page.target.evaluate(({serialized}) => {
@@ -106,11 +88,7 @@ async function renderVideo(data: DiscoData, id: string, convertToGif: boolean) {
     video.on("progress", (progress: number) => {
       void db.video.update({where: {id}, data: {progress: Math.floor(progress)}}).catch(console.error);
     });
-    await withDeadline(
-      video.startAndWait(),
-      renderDeadlineMs(),
-      'video.startAndWait',
-    );
+    await video.startAndWait();
 
     if (convertToGif) {
       await run(

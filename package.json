@@ -15,7 +15,7 @@
     "dev": "next dev",
     "dev:work": "tsx watch --env-file=.env src/worker/worker.ts",
     "lint": "next lint",
-    "postinstall": "prisma generate",
+    "postinstall": "patch-package --error-on-fail && prisma generate",
     "start": "next start",
     "work": "tsx --env-file=.env src/worker/worker.ts",
     "worker:prod": "tsx src/worker/worker.ts"
@@ -55,6 +55,7 @@
     "next": "^14.2.4",
     "next-auth": "^4.24.7",
     "next-themes": "^0.3.0",
+    "patch-package": "8.0.1",
     "pg-boss": "^10.1.3",
     "react": "^18.3.1",
     "react-beautiful-dnd": "^13.1.1",
